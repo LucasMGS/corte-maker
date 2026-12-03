@@ -81,6 +81,7 @@ Os cortes saem em `saida\<título do vídeo>\`, numerados do melhor para o pior 
 | `--inicio 1:30:00 --fim 2:00:00` | em links, baixa e analisa só esse trecho |
 | `--idioma pt` | fixa o idioma falado (padrão: detecta) |
 | `--sem-ia` | escolhe só pelos picos de áudio, sem Claude |
+| `--sem-filtro` | desliga o filtro automático de políticas do TikTok e YouTube (por padrão, cortes com risco de restrição/desmonetização não são gerados) |
 | `--sem-legenda` | não queima legenda |
 | `--comentario pt` | no fim de cada corte o vídeo para e uma voz neural narra um comentário escrito pela IA, com uma pergunta ao público, em `pt` (padrão) ou `en`; `nao` desliga. Título e descrição saem no mesmo idioma. Na primeira vez baixa o programa de voz e a voz para `voz\` (80 a 140 MB) |
 | (voz) | com `ELEVENLABS_API_KEY` no ambiente ou no arquivo `.env` da raiz, a narração usa a ElevenLabs (paga por caractere, mais natural); sem a chave, ou se ela falhar, usa a voz local gratuita. `ELEVENLABS_VOICE_ID` e `ELEVENLABS_MODEL` no `.env` trocam a voz e o modelo |
@@ -148,8 +149,9 @@ Para desconectar, use **Desconectar o canal** na janela de publicar, ou tire o a
 
 1. Transcreve o áudio com tempo por palavra (faster-whisper, na GPU).
 2. Mede o volume ao longo do vídeo e marca os picos (gritos, risadas, ação).
-3. Manda a transcrição com os picos marcados para o Claude, que devolve os trechos, nota de 0 a 100, título, descrição e hashtags.
-4. Sem acesso ao Claude, cai para os picos de áudio (funciona, mas com títulos genéricos).
+3. Manda a transcrição com os picos marcados para o Claude, que devolve os trechos, nota de 0 a 100, título, descrição e hashtags — já descartando momentos que violam as políticas de uso, recomendação (For You Feed) ou monetização do TikTok e do YouTube.
+4. Antes de renderizar cada corte, envia uma folha de quadros do vídeo junto com a fala e os textos do corte para revisão rápida (visão + texto). Se detectar risco de restrição (como conteúdo sexual, nudez, produtos adultos/brinquedos sexuais, gore nos primeiros segundos, discurso de ódio ou vulgaridade focada), o corte é descartado sem ser gerado.
+5. Sem acesso ao Claude, cai para os picos de áudio (funciona, mas com títulos genéricos).
 
 O acesso ao Claude usa, nesta ordem: a `ANTHROPIC_API_KEY` do ambiente ou do `.env` (API paga por uso) ou o Claude Code instalado na máquina (`claude`, com a sua assinatura). Se aparecer "login expirado", abra um terminal, rode `claude` e digite `/login`.
 

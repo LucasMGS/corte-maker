@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
-from . import gasto, ia, progresso
+from . import gasto, ia, politicas, progresso
 from .audio import PASSO
 from .narrar import IDIOMAS
 
@@ -90,9 +90,11 @@ def _transcricao(linhas: list[Linha]) -> str:
     return "\n".join(f"[{l.n}] {hms(l.inicio)} {'🔊 ' if l.pico else ''}{l.texto}" for l in linhas)
 
 
-def triar(linhas: list[Linha], titulo: str, canal: str, contexto: str, dmin: int, dmax: int) -> tuple[int, str]:
+def triar(linhas: list[Linha], titulo: str, canal: str, contexto: str, dmin: int, dmax: int,
+          sem_filtro: bool = False) -> tuple[int, str]:
     """Triagem do modo ao vivo: o modelo barato lê o trecho e dá a nota do melhor momento que há nele.
     Quem chama decide, pela nota, se vale gastar a análise completa. Devolve (nota, motivo)."""
+    regras = f"\n\n{politicas.REGRAS_TRIAGEM}" if not sem_filtro else ""
     return ia.triar(f"""{_cabecalho(titulo, canal, contexto)}
 
 Abaixo está a transcrição de um trecho do vídeo, uma fala por linha, no formato:
@@ -106,10 +108,10 @@ Um bom corte:
 - é entendido sozinho, sem precisar do resto do vídeo;
 - tem começo e desfecho: a piada completa, o fail e a reação, a jogada e o resultado, a opinião e o argumento.
 
-Costumam funcionar: reações fortes, momentos engraçados, fails, jogadas impressionantes, bugs, descobertas e novidades do jogo, opiniões polêmicas, histórias curtas.
+Costumam funcionar: reações fortes, momentos engraçados, fails, jogadas impressionantes, bugs, descobertas e novidades do jogo, opiniões polêmicas, histórias curtas.{regras}
 
 Escala da nota, potencial de engajamento: 90 ou mais só para momentos excepcionais; 75 a 89 para um corte bom, que vale publicar; 50 a 74 para algo morno; abaixo de 50 quando é conversa comum, espera, leitura de chat ou nada acontece.
-Uma nota alta só faz o trecho passar por uma segunda avaliação, mais cuidadosa; uma nota baixa descarta o trecho de vez. Na dúvida entre duas notas, fique com a mais alta.
+Uma nota alta só faz o trecho passar por uma segunda avaliação, mais cuidadosa; uma nota baixa descarta o trecho de vez. Na dúvida entre duas notas, fique com a mais alta (exceto em caso de risco de restrição nas plataformas, que sempre leva nota 0).
 
 Devolva:
 - nota: a nota do melhor momento do trecho.
@@ -120,7 +122,7 @@ Transcrição:
 
 
 def _prompt(linhas: list[Linha], titulo: str, canal: str, contexto: str, k: int, dmin: int, dmax: int,
-            comentario: str = "", abertura: bool = False) -> str:
+            comentario: str = "", abertura: bool = False, sem_filtro: bool = False) -> str:
     cabecalho = _cabecalho(titulo, canal, contexto)
     if comentario:
         lingua = IDIOMAS[comentario]
@@ -134,6 +136,7 @@ O comentário será lido por uma voz sintética: escreva como se fala, com energ
     else:
         idioma_textos = "no idioma do vídeo"
         narrador = '- abertura e fecho: deixe os dois como texto vazio ("").'
+    regras = f"\n\n{politicas.REGRAS_SELECAO}" if not sem_filtro else ""
     transcricao = _transcricao(linhas)
     return f"""{cabecalho}
 
@@ -150,7 +153,7 @@ Um bom corte:
 - tem ritmo: não carrega no meio trechos longos de espera, silêncio ou tela de carregamento (os horários das linhas mostram onde há buracos na fala);
 - termina logo depois do ponto alto, numa frase concluída.
 
-Costumam funcionar: reações fortes, momentos engraçados, fails, jogadas impressionantes, bugs, descobertas e novidades do jogo, opiniões polêmicas, histórias curtas.
+Costumam funcionar: reações fortes, momentos engraçados, fails, jogadas impressionantes, bugs, descobertas e novidades do jogo, opiniões polêmicas, histórias curtas.{regras}
 
 Para cada momento devolva:
 - linha_inicio e linha_fim: números das linhas (inclusive) em que o corte começa e termina. Confira pelos horários que a duração fica entre {dmin} e {dmax} segundos.
@@ -162,7 +165,7 @@ Para cada momento devolva:
 - motivo: uma frase dizendo por que o momento funciona.
 {narrador}
 
-Não force: se o trecho não tiver nada que valha um corte, devolva a lista vazia. Os momentos não podem se sobrepor.
+Não force: se o trecho não tiver nada que valha um corte (ou se os únicos trechos chamativos violarem as políticas acima), devolva a lista vazia. Os momentos não podem se sobrepor.
 
 Transcrição:
 {transcricao}"""
@@ -197,7 +200,7 @@ def _ajustar(linhas: list[Linha], a: int, b: int, dmin: int, dmax: int) -> tuple
 
 
 def por_ia(linhas: list[Linha], titulo: str, canal: str, contexto: str, n: int, dmin: int, dmax: int,
-           modelo: str | None, comentario: str = "", abertura: bool = False) -> list[Momento]:
+           modelo: str | None, comentario: str = "", abertura: bool = False, sem_filtro: bool = False) -> list[Momento]:
     """`comentario` é o idioma ("pt" ou "en") em que a IA escreve a narração de cada corte; vazio, não escreve.
     Com `abertura`, o narrador também fala antes do corte, e não só depois."""
     blocos = _blocos(linhas)
@@ -209,7 +212,9 @@ def por_ia(linhas: list[Linha], titulo: str, canal: str, contexto: str, n: int, 
 
     def analisar(bloco: list[Linha]) -> list[Momento]:
         gasto.usar(conta)
-        bruto = ia.pedir_momentos(_prompt(bloco, titulo, canal, contexto, k, dmin, dmax, comentario, abertura), modelo)
+        bruto = ia.pedir_momentos(
+            _prompt(bloco, titulo, canal, contexto, k, dmin, dmax, comentario, abertura, sem_filtro), modelo
+        )
         achados = []
         for m in bruto:
             try:
@@ -247,15 +252,16 @@ def por_ia(linhas: list[Linha], titulo: str, canal: str, contexto: str, n: int, 
 
 
 def descrever(linhas: list[Linha], titulo: str, canal: str, contexto: str, duracao: float, modelo: str | None,
-              comentario: str = "", abertura: bool = False) -> Momento | None:
+              comentario: str = "", abertura: bool = False, sem_filtro: bool = False) -> Momento | None:
     """Um corte que o dono do canal escolheu à mão: a IA não escolhe o trecho, só escreve título, descrição,
     hashtags e a narração. Devolve um momento cobrindo o trecho inteiro, ou None se não houver fala para ler."""
     if not linhas:
         return None
-    pedido = _prompt(linhas, titulo, canal, contexto, 1, 1, max(2, int(duracao) + 1), comentario, abertura) + (
+    pedido = _prompt(linhas, titulo, canal, contexto, 1, 1, max(2, int(duracao) + 1), comentario, abertura, sem_filtro) + (
         f"\n\nATENÇÃO: este trecho inteiro já foi escolhido à mão pelo dono do canal para virar um corte. "
         f"Devolva exatamente um momento, com linha_inicio {linhas[0].n} e linha_fim {linhas[-1].n}. "
-        f"Não devolva a lista vazia. A nota continua sendo a sua avaliação sincera do trecho.")
+        f"Não devolva a lista vazia. Mantenha título, gancho, descrição e narração limpos e adequados às "
+        f"políticas das plataformas. A nota continua sendo a sua avaliação sincera do trecho.")
     bruto = ia.pedir_momentos(pedido, modelo)
     if not bruto:
         return None

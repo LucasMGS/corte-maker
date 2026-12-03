@@ -40,6 +40,8 @@ def _argumentos() -> tuple[list[str], pipeline.Opcoes, bool]:
     p.add_argument("--whisper", default="large-v3-turbo", help="modelo de transcrição (padrão: large-v3-turbo)")
     p.add_argument("--modelo", default=None, help="modelo do Claude para a análise (padrão: o da sua conta)")
     p.add_argument("--sem-ia", action="store_true", help="não usa o Claude; escolhe os momentos só pelos picos de áudio")
+    p.add_argument("--sem-filtro", action="store_true",
+                   help="desliga o filtro de políticas do TikTok e YouTube (o padrão é não gerar cortes com risco de restrição)")
     p.add_argument("--sem-legenda", action="store_true", help="não queima legenda no vídeo")
     p.add_argument("--marca", default=pipeline.MARCA,
                    help=f'assinatura do canal no topo de cada corte (padrão: {pipeline.MARCA}; use --marca "" para tirar)')

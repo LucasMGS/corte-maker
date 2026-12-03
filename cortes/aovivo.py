@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import audio, baixar, ffmpeg, gasto, ia, momentos, pipeline, progresso, transcrever
+from . import audio, baixar, ffmpeg, gasto, ia, momentos, pipeline, politicas, progresso, transcrever
 from .momentos import Momento, hms
 from .pipeline import Opcoes
 
@@ -154,14 +154,14 @@ def _achar(o: Opcoes, linhas: list, energia, titulo: str, canal: str, duracao: f
         try:
             if o.triagem and not ia.modelo_barato(o.modelo):
                 try:
-                    nota, _ = momentos.triar(linhas, titulo, canal, contexto, o.dmin, o.dmax)
+                    nota, _ = momentos.triar(linhas, titulo, canal, contexto, o.dmin, o.dmax, o.sem_filtro)
                 except ia.IAErro:
                     nota = 100  # triagem indisponível: a análise completa decide (e avisa, se também falhar)
                 if nota < o.limiar - momentos.FOLGA_TRIAGEM:
                     situacao["triagem"] = nota
                     return []
             achados = momentos.por_ia(linhas, titulo, canal, contexto, POR_JANELA, o.dmin, o.dmax, o.modelo, o.narracao,
-                                      o.abertura)
+                                      o.abertura, o.sem_filtro)
             if situacao["ia_falhou"]:
                 progresso.info("A IA voltou a responder.")
                 situacao["ia_falhou"] = False
@@ -203,6 +203,7 @@ def _analisar(o: Opcoes, janela: list[Pedaco], trabalho: Path, pasta: Path, mani
     fonte = baixar.Fonte(manifesto["titulo"], manifesto["canal"], manifesto["url"], video, trabalho)
     melhor = max((m.nota for m in achados), default=0)
     novos = 0
+    descartados = 0
     for m in sorted(achados, key=lambda m: m.inicio):
         ini, fim = t0 + m.inicio, t0 + m.fim
         if m.nota < o.limiar or (not final and m.fim > info.duracao - MARGEM):
@@ -210,6 +211,13 @@ def _analisar(o: Opcoes, janela: list[Pedaco], trabalho: Path, pasta: Path, mani
         if any(min(fim, b) - max(ini, a) > 1.0 for a, b in emitidos):
             continue  # já virou corte numa análise anterior (as janelas se sobrepõem)
         m.fim = min(m.fim, info.duracao)
+        if not o.sem_ia:
+            veredito = politicas.verificar(video, m.inicio, m.fim, palavras, m, sem_filtro=o.sem_filtro)
+            if not veredito.permitido:
+                emitidos.append((ini, fim))  # evita revisar o mesmo trecho restrito na janela seguinte
+                descartados += 1
+                progresso.aviso(f"Corte descartado (restrição {veredito.resumo}): {m.titulo} | {hms(ini)}")
+                continue
         if m.origem == "audio":
             m.titulo = f"{manifesto['titulo'][:48]} — {hms(ini)}"
         item = pipeline.publicar(m, len(manifesto["cortes"]) + 1, pasta, fonte, info, palavras, o, t0)
@@ -222,7 +230,9 @@ def _analisar(o: Opcoes, janela: list[Pedaco], trabalho: Path, pasta: Path, mani
         progresso.info(f"Novo corte: {m.titulo} | nota {m.nota} | {hms(ini)} | {m.fim - m.inicio:.0f}s")
     if not novos:
         detalhe = f" (melhor nota: {melhor}, mínimo: {o.limiar})" if achados and melhor < o.limiar else ""
-        if situacao.get("triagem") is not None:
+        if descartados:
+            detalhe = f" ({descartados} descartado(s) por risco de restrição)"
+        elif situacao.get("triagem") is not None:
             detalhe = (f" (triagem rápida: nota {situacao['triagem']}; a análise completa roda a partir de "
                        f"{o.limiar - momentos.FOLGA_TRIAGEM})")
         progresso.info(f"{hms(t0)}–{hms(t0 + info.duracao)}: nenhum corte novo{detalhe}.")
@@ -256,7 +266,7 @@ def _cortar_manual(o: Opcoes, pedacos: list[Pedaco], inicio: float, fim: float, 
         if not o.sem_ia and ia.backend():
             try:
                 m = momentos.descrever(linhas, manifesto["titulo"], manifesto["canal"], o.contexto, b - a, o.modelo,
-                                       o.narracao, o.abertura)
+                                       o.narracao, o.abertura, o.sem_filtro)
             except ia.IAErro as erro:
                 progresso.aviso(f"IA indisponível para o corte manual ({erro}). Ele sai com título genérico.")
         if m is None:

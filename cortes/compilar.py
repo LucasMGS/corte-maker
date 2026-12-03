@@ -30,7 +30,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import audio, baixar, editar, ffmpeg, gasto, ia, legendas, pipeline, progresso
+from . import audio, baixar, editar, ffmpeg, gasto, ia, legendas, pipeline, politicas, progresso
 from .pipeline import MARCA, RAIZ, nome_arquivo
 
 MANIFESTO = "compilacao.json"
@@ -130,6 +130,7 @@ Regras:
 - Nunca ponha na mesma compilação dois cortes que mostram o mesmo momento.
 - Não misture jogos sem relação nem idiomas: todos os cortes de uma compilação no mesmo idioma.
 - Ordem: o corte mais forte primeiro, para segurar quem acabou de chegar; o segundo mais forte por último, para fechar bem; no meio, alterne canais e tipos de momento para o ritmo não cair.
+{politicas.REGRAS_COMPILACAO}
 
 Para cada compilação devolva:
 - tema: o tema em até 5 palavras (vira nome de pasta).

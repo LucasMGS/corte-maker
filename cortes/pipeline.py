@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import audio, baixar, editar, ffmpeg, gasto, ia, momentos, narrar, progresso, transcrever
+from . import audio, baixar, editar, ffmpeg, gasto, ia, momentos, narrar, politicas, progresso, transcrever
 from .config import config
 from .momentos import Momento, hms
 
@@ -37,6 +37,7 @@ class Opcoes:
     whisper: str = "large-v3-turbo"
     modelo: str | None = None
     sem_ia: bool = False
+    sem_filtro: bool = False  # desliga o filtro de políticas do TikTok e YouTube (o padrão é não gerar cortes com risco de restrição)
     sem_legenda: bool = False
     marca: str = MARCA  # vazio: sem marca
     comentario: str = "pt"  # idioma do comentário que a IA escreve e uma voz narra em cada corte; "nao" desliga
@@ -101,12 +102,14 @@ def _escolher(o: Opcoes, fonte: baixar.Fonte, linhas: list, energia, duracao: fl
     # O número é a versão do roteiro pedido à IA; sobe quando o formato da narração muda.
     chave = hashlib.sha1(json.dumps(
         [o.cortes, o.dmin, o.dmax, o.contexto, o.modelo, o.sem_ia, o.whisper, o.idioma]
+        + ([] if o.sem_ia else [o.sem_filtro, "politicas_v1"])
         + ([o.narracao, o.abertura, 3] if o.narracao else [])).encode()).hexdigest()[:10]
     cache = fonte.pasta / f"momentos_{chave}.json"
     if cache.exists():
         progresso.info("Reaproveitando a análise anterior deste vídeo.")
         return [Momento(**m) for m in json.loads(cache.read_text(encoding="utf-8"))]
 
+    usou_ia = False
     achados: list[Momento] = []
     if o.sem_ia:
         progresso.info("IA desligada: usando picos de áudio.")
@@ -117,15 +120,15 @@ def _escolher(o: Opcoes, fonte: baixar.Fonte, linhas: list, energia, duracao: fl
     else:
         try:
             achados = momentos.por_ia(linhas, fonte.titulo, fonte.canal, o.contexto, o.cortes, o.dmin, o.dmax, o.modelo,
-                                      o.narracao, o.abertura)
+                                      o.narracao, o.abertura, o.sem_filtro)
+            usou_ia = True
             if not achados:
-                progresso.info("A IA não achou momentos fortes: completando com picos de áudio.")
+                progresso.info("A IA não achou momentos fortes e adequados às políticas neste vídeo.")
         except ia.IAErro as erro:
             dica = " Se for login expirado: abra um terminal, rode `claude` e digite /login." if ia.backend() == "cli" else ""
             progresso.aviso(f"IA indisponível ({erro}).{dica} Seguindo só com picos de áudio, com títulos genéricos.")
 
-    usou_ia = bool(achados)
-    if not achados:
+    if not usou_ia:
         achados = momentos.por_audio(energia, linhas, fonte.titulo, o.cortes, o.dmin, o.dmax, duracao)
     if usou_ia or o.sem_ia:  # plano B por falha não vai para o cache: na próxima tenta a IA de novo
         cache.write_text(json.dumps([m.como_dict() for m in achados], ensure_ascii=False, indent=1), encoding="utf-8")
@@ -477,9 +480,10 @@ def processar(origem: str, o: Opcoes) -> dict | None:
         return None
 
     progresso.etapa(5, 5, f"{'Baixando e editando' if por_trechos else 'Editando'} {len(escolhidos)} corte(s)")
-    pasta = pasta_nova(o.saida, nome_arquivo(fonte.titulo, 60))
+    pasta: Path | None = None
     deslocamento = (o.inicio or 0.0) if link else 0.0
     itens = []
+    descartados = 0
     for i, m in enumerate(escolhidos, start=1):
         m.fim = min(m.fim, duracao)
         if por_trechos:
@@ -491,13 +495,41 @@ def processar(origem: str, o: Opcoes) -> dict | None:
                 info_trecho = ffmpeg.info(bruto)
                 m.inicio = max(m.inicio, comeco)
                 m.fim = min(m.fim, comeco + info_trecho.duracao)
-                itens.append(publicar(m, i, pasta, fonte, info_trecho, palavras, o, deslocamento, bruto, comeco))
+                if not o.sem_ia:
+                    palavras_trecho = [{"i": p["i"] - comeco, "f": p["f"] - comeco, "t": p["t"]}
+                                       for p in palavras if m.inicio - 1 <= p["i"] <= m.fim + 1]
+                    veredito = politicas.verificar(bruto, m.inicio - comeco, m.fim - comeco, palavras_trecho, m,
+                                                   sem_filtro=o.sem_filtro)
+                    if not veredito.permitido:
+                        descartados += 1
+                        progresso.aviso(f"Corte descartado (restrição {veredito.resumo}): {m.titulo}")
+                        progresso.pct(100 * i / len(escolhidos))
+                        continue
+                if pasta is None:
+                    pasta = pasta_nova(o.saida, nome_arquivo(fonte.titulo, 60))
+                itens.append(publicar(m, len(itens) + 1, pasta, fonte, info_trecho, palavras, o, deslocamento, bruto, comeco))
             finally:
                 bruto.unlink(missing_ok=True)
         else:
-            itens.append(publicar(m, i, pasta, fonte, info, palavras, o, deslocamento))
+            if not o.sem_ia:
+                veredito = politicas.verificar(fonte.video, m.inicio, m.fim, palavras, m, sem_filtro=o.sem_filtro)
+                if not veredito.permitido:
+                    descartados += 1
+                    progresso.aviso(f"Corte descartado (restrição {veredito.resumo}): {m.titulo}")
+                    progresso.pct(100 * i / len(escolhidos))
+                    continue
+            if pasta is None:
+                pasta = pasta_nova(o.saida, nome_arquivo(fonte.titulo, 60))
+            itens.append(publicar(m, len(itens) + 1, pasta, fonte, info, palavras, o, deslocamento))
         progresso.pct(100 * i / len(escolhidos))
-        progresso.info(f"{i:02d} | nota {m.nota:3d} | {m.fim - m.inicio:4.0f}s | {m.titulo}")
+        progresso.info(f"{len(itens):02d} | nota {m.nota:3d} | {m.fim - m.inicio:4.0f}s | {m.titulo}")
+
+    if not itens or pasta is None:
+        progresso.info(f"Nenhum corte gerado ({descartados} descartado(s) por risco de restrição)."
+                       if descartados else "Nenhum momento encontrado neste vídeo.")
+        _fechar_conta(conta, "video", fonte.titulo, fonte.url, duracao, 0)
+        _limpar(fonte, wav)
+        return None
 
     manifesto = {
         "pasta": pasta.name, "titulo": fonte.titulo, "canal": fonte.canal, "url": fonte.url,

@@ -7,6 +7,7 @@ Dois caminhos, nesta ordem:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
@@ -19,11 +20,13 @@ from .config import config
 MODELO_API = "claude-opus-5-5"
 MODELO_TRIAGEM = "claude-haiku-5-5"  # filtro barato do modo ao vivo: decide se o trecho merece a análise completa
 ESFORCO_TRIAGEM = "low"  # quanto o modelo da triagem pensa antes de responder
+ESFORCO_POLITICAS = "medium"  # revisão visual + texto de políticas do TikTok e YouTube antes de gerar o corte
 
 SISTEMA = (
     "Você é um editor profissional de cortes para YouTube Shorts e TikTok, especializado em lives e "
     "vídeos de games. Recebe a transcrição numerada de um trecho de vídeo e escolhe os momentos com "
-    "maior potencial de engajamento como vídeo curto vertical."
+    "maior potencial de engajamento como vídeo curto vertical, respeitando rigorosamente as diretrizes "
+    "da comunidade, recomendação (For You Feed) e monetização do TikTok e do YouTube."
 )
 
 ESQUEMA = {
@@ -116,7 +119,41 @@ ESQUEMA_TEMAS = {
 }
 
 
+SISTEMA_POLITICAS = (
+    "Você é um revisor rigoroso de conformidade e monetização para YouTube (Shorts e vídeos normais) e TikTok. "
+    "Avalia quadros de vídeo, transcrição e metadados de cortes de games/lives para barrar antes da geração "
+    "qualquer corte que sofreria remoção, restrição de idade (+18), ícone amarelo (anúncios limitados) ou bloqueio "
+    "do For You Feed."
+)
+
+ESQUEMA_POLITICAS = {
+    "type": "object",
+    "properties": {
+        "permitido": {"type": "boolean"},
+        "categoria": {
+            "type": "string",
+            "enum": [
+                "nenhuma", "produtos_adultos", "sexual_nudez", "violencia_grafica", "odio_assedio",
+                "linguagem_pesada", "automutilacao", "drogas_regulados", "perigoso_ilegal", "direitos_autorais",
+            ],
+        },
+        "plataformas": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["tiktok", "youtube"]},
+        },
+        "motivo": {"type": "string"},
+    },
+    "required": ["permitido", "categoria", "plataformas", "motivo"],
+    "additionalProperties": False,
+}
+
+
 class IAErro(RuntimeError):
+    pass
+
+
+class IARecusa(IAErro):
+    """A própria IA recusou analisar o trecho por conter material explícito/sensível."""
     pass
 
 
@@ -194,17 +231,41 @@ Devolva exatamente {len(textos)} traduções, na mesma ordem das linhas.
     return [" ".join(str(t).split()) for t in traducoes]
 
 
-def _pedir(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo: str) -> dict:
-    """`tipo` ("analise", "traducao", "triagem" ou "temas") serve para a conta de gastos separar as chamadas."""
+def revisar_politicas(prompt: str, imagem: bytes | None = None, modelo: str | None = None) -> dict:
+    """Revisa quadros do vídeo, fala e metadados contra as políticas de TikTok e YouTube."""
+    imagens = [("image/jpeg", imagem)] if imagem else None
+    resposta = _pedir(prompt, modelo or MODELO_TRIAGEM, SISTEMA_POLITICAS, ESQUEMA_POLITICAS, "politicas",
+                      imagens=imagens, esforco=ESFORCO_POLITICAS)
+    if not isinstance(resposta, dict) or "permitido" not in resposta:
+        raise IAErro("a revisão de políticas veio fora do formato esperado")
+    return resposta
+
+
+def _conteudo(prompt: str, imagens: list[tuple[str, bytes]] | None) -> str | list[dict]:
+    if not imagens:
+        return prompt
+    blocos: list[dict] = [
+        {"type": "image", "source": {"type": "base64", "media_type": mime,
+                                     "data": base64.b64encode(dados).decode("ascii")}}
+        for mime, dados in imagens
+    ]
+    blocos.append({"type": "text", "text": prompt})
+    return blocos
+
+
+def _pedir(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo: str,
+           imagens: list[tuple[str, bytes]] | None = None, esforco: str | None = None) -> dict:
+    """`tipo` ("analise", "traducao", "triagem", "temas" ou "politicas") separa as chamadas na conta de gastos."""
     qual = backend()
     if qual == "api":
-        return _via_api(prompt, modelo, sistema, esquema, tipo)
+        return _via_api(prompt, modelo, sistema, esquema, tipo, imagens, esforco)
     if qual == "cli":
-        return _via_cli(prompt, modelo, sistema, esquema, tipo)
+        return _via_cli(prompt, modelo, sistema, esquema, tipo, imagens, esforco)
     raise IAErro("nenhum acesso ao Claude encontrado (defina ANTHROPIC_API_KEY ou instale/logue o Claude Code)")
 
 
-def _via_api(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo: str) -> dict:
+def _via_api(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo: str,
+             imagens: list[tuple[str, bytes]] | None = None, esforco: str | None = None) -> dict:
     import anthropic
 
     modelo = modelo or MODELO_API
@@ -212,9 +273,9 @@ def _via_api(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo:
         model=modelo,
         max_tokens=16000,
         system=sistema,
-        output_config={"effort": ESFORCO_TRIAGEM if tipo == "triagem" else "medium",
+        output_config={"effort": esforco or (ESFORCO_TRIAGEM if tipo == "triagem" else "medium"),
                        "format": {"type": "json_schema", "schema": esquema}},
-        messages=[{"role": "user", "content": prompt}],
+        messages=[{"role": "user", "content": _conteudo(prompt, imagens)}],
     )
     try:
         cliente = anthropic.Anthropic(api_key=config("ANTHROPIC_API_KEY"))
@@ -237,20 +298,48 @@ def _via_api(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo:
     gasto.ia(tipo, [resposta.model], uso.input_tokens or 0, uso.output_tokens or 0,
              getattr(uso, "cache_read_input_tokens", 0) or 0, getattr(uso, "cache_creation_input_tokens", 0) or 0)
     if resposta.stop_reason == "refusal":
-        raise IAErro("a IA recusou analisar este trecho")
+        raise IARecusa("a IA recusou analisar este trecho")
     if resposta.stop_reason == "max_tokens":
         raise IAErro("resposta da IA cortada por limite de tamanho")
     texto = next((b.text for b in resposta.content if b.type == "text"), "")
     return _ler_json(texto)
 
 
-def _via_cli(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo: str) -> dict:
-    cmd = [shutil.which("claude"), "-p", "--output-format", "json", "--tools", "", "--no-session-persistence",
-           "--system-prompt", sistema, "--json-schema", json.dumps(esquema)]
+def _ler_stream_result(texto: str) -> dict:
+    """Lê a linha final `type == "result"` devolvida pelo Claude CLI em `--output-format stream-json`."""
+    ultimo = None
+    for linha in texto.splitlines():
+        linha = linha.strip()
+        if not linha:
+            continue
+        try:
+            evento = json.loads(linha)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(evento, dict) and evento.get("type") == "result":
+            ultimo = evento
+    if ultimo is None:
+        raise json.JSONDecodeError("sem evento result", texto, 0)
+    return ultimo
+
+
+def _via_cli(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo: str,
+             imagens: list[tuple[str, bytes]] | None = None, esforco: str | None = None) -> dict:
+    if imagens:
+        # imagens vão como blocos base64 no stream-json de entrada (o CLI exige stream-json na saída com --verbose)
+        cmd = [shutil.which("claude"), "-p", "--input-format", "stream-json", "--output-format", "stream-json",
+               "--verbose", "--tools", "", "--no-session-persistence",
+               "--system-prompt", sistema, "--json-schema", json.dumps(esquema)]
+        entrada = json.dumps({"type": "user", "message": {"role": "user", "content": _conteudo(prompt, imagens)}}) + "\n"
+    else:
+        cmd = [shutil.which("claude"), "-p", "--output-format", "json", "--tools", "", "--no-session-persistence",
+               "--system-prompt", sistema, "--json-schema", json.dumps(esquema)]
+        entrada = prompt
     if modelo:
         cmd += ["--model", modelo]
-    if tipo == "triagem":  # a análise e a tradução seguem no esforço padrão do Claude Code
-        cmd += ["--effort", ESFORCO_TRIAGEM]
+    esforco_final = esforco or (ESFORCO_TRIAGEM if tipo == "triagem" else None)
+    if esforco_final:  # a análise e a tradução seguem no esforço padrão do Claude Code
+        cmd += ["--effort", esforco_final]
 
     env = dict(os.environ)
     if env.get("CLAUDECODE"):
@@ -262,13 +351,13 @@ def _via_cli(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo:
 
     with tempfile.TemporaryDirectory() as pasta:  # pasta vazia: não carrega contexto de projeto
         try:
-            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
+            r = subprocess.run(cmd, input=entrada, capture_output=True, text=True, encoding="utf-8",
                                errors="replace", cwd=pasta, env=env, timeout=900)
         except subprocess.TimeoutExpired as e:
             raise IAErro("o Claude CLI demorou demais para responder") from e
 
     try:
-        saida = json.loads(r.stdout)
+        saida = _ler_stream_result(r.stdout) if imagens else json.loads(r.stdout)
     except json.JSONDecodeError as e:
         raise IAErro(f"o Claude CLI falhou: {(r.stderr or r.stdout).strip()[-300:]}") from e
     uso = saida.get("usage") if isinstance(saida.get("usage"), dict) else {}
@@ -278,8 +367,13 @@ def _via_cli(prompt: str, modelo: str | None, sistema: str, esquema: dict, tipo:
                  int(uso.get("output_tokens") or 0), int(uso.get("cache_read_input_tokens") or 0),
                  int(uso.get("cache_creation_input_tokens") or 0),
                  float(custo) if isinstance(custo, (int, float)) else None)
+    if saida.get("stop_reason") == "refusal":
+        raise IARecusa("a IA recusou analisar este trecho")
     if saida.get("is_error"):
-        raise IAErro(str(saida.get("result") or "erro desconhecido do Claude CLI"))
+        msg = str(saida.get("result") or "erro desconhecido do Claude CLI")
+        if "refusal" in msg.lower():
+            raise IARecusa(msg)
+        raise IAErro(msg)
     estruturado = saida.get("structured_output")
     if isinstance(estruturado, dict):
         return estruturado
